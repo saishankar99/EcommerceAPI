@@ -9,54 +9,78 @@ from decimal import Decimal
 from cache import redis_client
 import stripe
 from config import settings
+from typing import Annotated
 
 stripe.api_key = settings.stripe_secret_key
 
 router = APIRouter(prefix = "/orders", tags=["orders"])
 
+def order_request_comparison(incoming_order_items: dict, existing_order_items: dict):
+    if len(incoming_order_items) != len(existing_order_items):
+        return False
+    for item in incoming_order_items:
+        if item not in existing_order_items or incoming_order_items[item] != existing_order_items[item]:
+            return False
+    return True
+
 @router.post("/", response_model = schemas.OrderResponse, status_code = status.HTTP_201_CREATED)
 def create_order(
     order: schemas.OrderCreate,
+    idempotency_key: str|None = Header(default=None,alias="Idempotency-Key")
     db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user),
-    idempotency_key: str|None = Header(default=None,alias="Idempotency-Key")
+    
 ):
     if not idempotency_key:
         raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST, detail = "Idempotency-Key header is mandatory")
-    existing_order = db.query(models.Order).filter(models.Order.user_id == current_user.id, models.Order.idempotency_key == idempotency_key).first()
-    if existing_order:
-        return existing_order
-    
-    total = Decimal("0")
-    order_items=[]
-    for item in order.items:
-        product = db.query(models.Products).filter(models.Products.id == item.product_id).with_for_update().first()
-        if not product:
-            raise HTTPException(status_code = status.HTTP_404_NOT_FOUND, detail = f"Product {item.product_id} not found")
-        if product.stock<item.quantity:
-            raise HTTPException(status_code = status.HTTP_409_CONFLICT, detail = f"Insufficient stock for {product.name}. Available {product.stock}")
-        product.stock-=item.quantity
-        total+= product.price * item.quantity
-        order_items.append(models.OrderItem(
-            product_id = item.product_id,
-            quantity = item.quantity,
-            price_at_purchase = product.price
-        ))
-    new_order = models.Order(
-        user_id = current_user.id,
-        total_amount = total,
-        items = order_items,
-        idempotency_key = idempotency_key
-    )
+    # Claim the idempotency key
     try:
+        new_order =  models.Order(
+            user_id = current_user.id,
+            total_amount = Decimal("0"),
+            idempotency_key = idempotency_key
+        )
         db.add(new_order)
+        db.flush()
+    
+
+    
+        total = Decimal("0")
+        order_items=[]
+        for item in order.items:
+            product = db.query(models.Products).filter(models.Products.id == item.product_id).with_for_update().first()
+            if not product:
+                raise HTTPException(status_code = status.HTTP_404_NOT_FOUND, detail = f"Product {item.product_id} not found")
+            if product.stock<item.quantity:
+                raise HTTPException(status_code = status.HTTP_409_CONFLICT, detail = f"Insufficient stock for {product.name}. Available {product.stock}")
+            product.stock-=item.quantity
+            total+= product.price * item.quantity
+            order_items.append(models.OrderItem(
+                product_id = item.product_id,
+                quantity = item.quantity,
+                price_at_purchase = product.price
+            ))
+        new_order.items = order_items
+        new_order.total_amount = total
+        # db.add(new_order)
         db.commit()
     except IntegrityError:
         db.rollback()
         existing_order = db.query(models.Order).filter(models.Order.user_id == current_user.id, models.Order.idempotency_key == idempotency_key).first()
         if existing_order:
-            return existing_order
+            incoming_order_items = {}
+            for item in order.items:
+                incoming_order_items[item.product_id] = incoming_order_items.get(item.product_id, 0) + item.quantity
+            existing_order_items = {}
+            for item in existing_order.items:
+                existing_order_items[item.product_id] = existing_order_items.get(item.product_id, 0) + item.quantity
+            if order_request_comparison(incoming_order_items, existing_order_items):
+                return existing_order
+            raise HTTPException(status_code = status.HTTP_409_CONFLICT, detail = "Order with the same idempotency key already exists with different items") 
         raise HTTPException(status_code = status.HTTP_409_CONFLICT, detail="Data could not be processed due to data conflict")
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception: 
         db.rollback()
         raise HTTPException(status_code = 500, detail = "Order could not be processed")
