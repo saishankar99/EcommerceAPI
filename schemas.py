@@ -44,11 +44,11 @@ class ProductResponse(BaseModel):
         from_attributes = True
 
 class OrderItemCreate(BaseModel):
-    product_id : int 
-    quantity: int = Field(gt=0)
+    product_id : int = Field(gt=0)
+    quantity: int = Field(gt=0,le=10)
 
 class OrderCreate(BaseModel):
-    items: list[OrderItemCreate] = Field(min_length = 1)
+    items: list[OrderItemCreate] = Field(min_length = 1,max_length=30)
 
 class OrderItemResponse(BaseModel):
     id: int

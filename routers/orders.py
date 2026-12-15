@@ -10,6 +10,13 @@ from cache import redis_client
 import stripe
 from config import settings
 from typing import Annotated
+from pydantic import StringConstraints
+from datetime import datetime, timedelta, timezone
+import logging
+
+
+logger=logging.getLogger(__name__)
+
 
 stripe.api_key = settings.stripe_secret_key
 
@@ -23,47 +30,51 @@ def order_request_comparison(incoming_order_items: dict, existing_order_items: d
             return False
     return True
 
+IdempotencyKey = Annotated[str,StringConstraints(min_length=8, max_length=36,strip_whitespace=True), Header(alias="Idempotency-Key")]
+
 @router.post("/", response_model = schemas.OrderResponse, status_code = status.HTTP_201_CREATED)
 def create_order(
     order: schemas.OrderCreate,
-    idempotency_key: str|None = Header(default=None,alias="Idempotency-Key")
+    idempotency_key: IdempotencyKey,
     db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user),
-    
 ):
-    if not idempotency_key:
-        raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST, detail = "Idempotency-Key header is mandatory")
-    # Claim the idempotency key
     try:
         new_order =  models.Order(
             user_id = current_user.id,
             total_amount = Decimal("0"),
-            idempotency_key = idempotency_key
+            idempotency_key = idempotency_key,
+            reserved_until= datetime.now(timezone.utc)+timedelta(minutes=settings.order_reservation_minutes),
         )
         db.add(new_order)
         db.flush()
-    
-
+        incoming_order_items = {}
+        for item in order.items:
+            incoming_order_items[item.product_id] = incoming_order_items.get(item.product_id, 0) + item.quantity
+        incoming_order_items = dict(sorted(incoming_order_items.items()))
     
         total = Decimal("0")
         order_items=[]
-        for item in order.items:
-            product = db.query(models.Products).filter(models.Products.id == item.product_id).with_for_update().first()
+        for product_id in incoming_order_items:
+            product = db.query(models.Products).filter(models.Products.id == product_id).with_for_update().first()
             if not product:
-                raise HTTPException(status_code = status.HTTP_404_NOT_FOUND, detail = f"Product {item.product_id} not found")
-            if product.stock<item.quantity:
+                raise HTTPException(status_code = status.HTTP_404_NOT_FOUND, detail = f"Product {product_id} not found")
+            if product.stock<incoming_order_items[product_id]:
                 raise HTTPException(status_code = status.HTTP_409_CONFLICT, detail = f"Insufficient stock for {product.name}. Available {product.stock}")
-            product.stock-=item.quantity
-            total+= product.price * item.quantity
+            product.stock-=incoming_order_items[product_id]
+            total+= product.price * incoming_order_items[product_id]
             order_items.append(models.OrderItem(
-                product_id = item.product_id,
-                quantity = item.quantity,
+                product_id = product_id,
+                quantity = incoming_order_items[product_id],
                 price_at_purchase = product.price
             ))
         new_order.items = order_items
         new_order.total_amount = total
+        new_order.reserved_until= datetime.now(timezone.utc)+timedelta(minutes=settings.order_reservation_minutes)
         # db.add(new_order)
         db.commit()
+        db.refresh(new_order)
+        logger.info(f"Order: {new_order.id} created successfully")
     except IntegrityError:
         db.rollback()
         existing_order = db.query(models.Order).filter(models.Order.user_id == current_user.id, models.Order.idempotency_key == idempotency_key).first()
@@ -83,6 +94,7 @@ def create_order(
         raise
     except Exception: 
         db.rollback()
+        logger.exception("Unknown error")
         raise HTTPException(status_code = 500, detail = "Order could not be processed")
     db.refresh(new_order)
     try:
@@ -90,6 +102,7 @@ def create_order(
         keys.append("products:all")
         redis_client.delete(*keys)
     except Exception:
+        logger.warning("Existing cache for products is not cleared properly")
         pass # stale stock self-heals at TTL if Redis is down
     return new_order
 

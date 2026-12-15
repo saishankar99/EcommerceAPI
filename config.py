@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     stripe_secret_key: str
     stripe_webhook_secret: str
     access_token_expiry_minutes: int = 30 
+    order_reservation_minutes: int = 15
     model_config = SettingsConfigDict(env_file=".env")
 
 settings = Settings()
